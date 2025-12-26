@@ -2,6 +2,8 @@
 
 use core::marker::PhantomData;
 
+use embedded_hal_async::delay::DelayNs;
+
 use crate::{
     conversion, devices::OperatingMode, mode, Ads1x1x, BitFlags, ChannelId, Config, Error,
     ModeChangeError, Register,
@@ -35,13 +37,7 @@ where
         let config = config.with_high(BitFlags::OS);
         self.write_register(Register::CONFIG, config.bits)
     }
-}
 
-impl<I2C, IC, CONV, E> Ads1x1x<I2C, IC, CONV, mode::OneShot>
-where
-    I2C: embedded_hal::i2c::I2c<Error = E>,
-    CONV: conversion::ConvertMeasurement,
-{
     /// Requests that the ADC begins a conversion on the specified channel.
     ///
     /// The output value will be within `[2047..-2048]` for 12-bit devices
@@ -79,3 +75,64 @@ where
         Err(nb::Error::WouldBlock)
     }
 }
+
+impl<I2C, IC, CONV, E> Ads1x1x<I2C, IC, CONV, mode::OneShot>
+where
+    I2C: embedded_hal_async::i2c::I2c<Error = E>,
+    CONV: conversion::ConvertMeasurement,
+{
+    /// Changes to continuous operating mode.
+    pub async fn into_continuous_async(
+        mut self,
+    ) -> Result<Ads1x1x<I2C, IC, CONV, mode::Continuous>, ModeChangeError<E, Self>> {
+        if let Err(Error::I2C(e)) = self.set_operating_mode_async(OperatingMode::Continuous).await {
+            return Err(ModeChangeError::I2C(e, self));
+        }
+        Ok(Ads1x1x {
+            i2c: self.i2c,
+            address: self.address,
+            config: self.config,
+            fsr: self.fsr,
+            a_conversion_was_started: true,
+            _conv: PhantomData,
+            _ic: PhantomData,
+            _mode: PhantomData,
+        })
+    }
+
+    async fn trigger_measurement_async(&mut self, config: &Config) -> Result<(), Error<E>> {
+        let config = config.with_high(BitFlags::OS);
+        self.write_register_async(Register::CONFIG, config.bits).await
+    }
+
+    /// Requests that the ADC begins a conversion on the specified channel.
+    ///
+    /// The output value will be within `[2047..-2048]` for 12-bit devices
+    /// (`ADS101x`) and within `[32767..-32768]` for 16-bit devices (`ADS111x`).
+    /// The voltage that these values correspond to must be calculated using
+    /// the full-scale range ([`FullScaleRange`](crate::FullScaleRange)) selected.
+    ///
+    /// Returns `nb::Error::WouldBlock` while a measurement is in progress.
+    ///
+    /// In case a measurement was requested and after is it is finished a
+    /// measurement on a different channel is requested, a new measurement on
+    /// using the new channel selection is triggered.
+    #[allow(unused_variables)]
+    pub async fn read_async<CH: ChannelId<Self>, D: DelayNs>(&mut self, channel: CH, delay: &mut D) -> nb::Result<i16, Error<E>> {
+        // Configure mux for requested channel
+        let config = self.config.with_mux_bits(CH::channel_id());
+        self.trigger_measurement_async(&config).await?;
+
+        // Wait until conversion is finished
+        while self.is_measurement_in_progress_async().await? {
+            delay.delay_us(200).await;
+        }
+
+        // Read result
+        let value = self.read_register_async(Register::CONVERSION).await?;
+        self.a_conversion_was_started = false;
+
+        Ok(CONV::convert_measurement(value))
+    }
+}
+
